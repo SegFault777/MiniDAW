@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <thread>
 #include "../src/core/Files.h"
 #include "../src/core/FileTypes.h"
@@ -11,6 +12,7 @@
 #include "../src/core/I18n.h"
 #include "../src/core/Session.h"
 #include "../src/platform/Audio.h"
+#include "../src/platform/AudioBackends.h"
 #include "../src/platform/Decode.h"
 #include "../src/platform/Midi.h"
 #include "../src/platform/Mp3Encode.h"
@@ -23,9 +25,15 @@ static void sleepMs(int ms) { std::this_thread::sleep_for(std::chrono::milliseco
 
 static void testDevices() {
     const auto outs = platform::audioOutputs(), ins = platform::audioInputs();
-    CHECK(outs.size() == 1 && outs[0].id == "null" && outs[0].isDefault);
-    CHECK(ins.size() == 1 && ins[0].id == "null");
-    CHECK(platform::midiInputs().empty() && platform::openMidiInput(0, [](int, int, int) {}) == nullptr);
+    if (!platform::backend::hasSystemAudio()) {   // a machine without a sound system (a build server): only the silent devices
+        CHECK(outs.size() == 1 && outs[0].id == "null" && outs[0].isDefault);
+        CHECK(ins.size() == 1 && ins[0].id == "null");
+        CHECK(platform::midiInputs().empty() && platform::openMidiInput(0, [](int, int, int) {}) == nullptr);
+    } else {                                      // a machine with sound (Windows, macOS, Linux with ALSA): the system's devices, one of them the default
+        int defaults = 0;
+        for (const auto& d : outs) defaults += d.isDefault ? 1 : 0;
+        CHECK(!outs.empty() && defaults == 1);
+    }
 }
 
 struct Counter {
@@ -37,7 +45,7 @@ static void testOutputStream() {
     // a raw stream pulls audio at about the real-time rate
     Counter c;
     std::string err;
-    auto out = platform::openOutput("", 1024, [&](std::int16_t* o, int n) { for (int i = 0; i < n * 2; ++i) o[i] = 0; c.frames += n; ++c.calls; }, &err);
+    auto out = platform::openOutput("null", 1024, [&](std::int16_t* o, int n) { for (int i = 0; i < n * 2; ++i) o[i] = 0; c.frames += n; ++c.calls; }, &err);
     CHECK(out != nullptr && !out->failed() && out->status().find("44100 Hz") != std::string::npos);
     sleepMs(400);
     out.reset();                                              // stops and joins
@@ -68,13 +76,13 @@ static void testRecording() {
     Session s;
     std::unique_ptr<platform::AudioStream> in;
     Session::Hooks h;
-    h.startInput = [&] { std::string e; in = platform::openInput("", [&](const float* st, int n) { s.pushRecorded(std::vector<float>(st, st + size_t(n) * 2)); }, &e); };
+    h.startInput = [&] { std::string e; in = platform::openInput("null", [&](const float* st, int n) { s.pushRecorded(std::vector<float>(st, st + size_t(n) * 2)); }, &e); };
     h.stopInput = [&] { in.reset(); };
     s.setHooks(h);
     while (s.trackCount() > 0) s.removeTrack(0);
     int t = s.addTrack(TrackType::Audio, "Mic");
     s.setArmed(t, true);
-    auto out = platform::openOutput("", 512, [&](std::int16_t* o, int n) { s.fillInt16(o, n); }, nullptr);
+    auto out = platform::openOutput("null", 512, [&](std::int16_t* o, int n) { s.fillInt16(o, n); }, nullptr);
     CHECK(s.startRecording());
     CHECK(in != nullptr);
     sleepMs(600);
@@ -125,6 +133,39 @@ static void testDecode() {
     CHECK(s.trackCount() == 1 && s.snapshot()[0].regions[0].frames == 44100);
 }
 
+// The ALSA backend (Linux) against ALSA's own "null" device, which needs no sound card: the stream opens, asks for audio from its own
+// thread in whole periods of the size that was asked for, reports a status, and stops cleanly. A bad device name is an error, not a crash.
+static void testAlsaBackend() {
+#if defined(__linux__)
+    std::string err;
+    std::atomic<long long> frames{0};
+    std::atomic<int> calls{0}, biggest{0};
+    auto stream = platform::backend::openOutput("null", 256, [&](std::int16_t* out, int n) {
+        for (int i = 0; i < n * 2; ++i) out[i] = 0;
+        frames += n; ++calls; int b = biggest.load(); while (n > b && !biggest.compare_exchange_weak(b, n)) {}
+    }, &err);
+    if (!stream) { std::printf("alsa: skipped (%s)\n", err.c_str()); return; }   // no libasound on this machine
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    CHECK(calls > 2 && frames > 256);
+    CHECK(biggest.load() >= 64 && biggest.load() <= 256);               // a period is half of the 256 frames that were asked for
+    CHECK(!stream->failed() && stream->status().find("44100 Hz") != std::string::npos);
+    stream.reset();                                                        // the thread has stopped: no more calls
+    const int after = calls.load();
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    CHECK(calls.load() == after);
+    {   // the smallest buffer: 64 frames are two periods of 32
+        std::atomic<int> big{0};
+        auto small = platform::backend::openOutput("null", 64, [&](std::int16_t* o, int n) { for (int i = 0; i < n * 2; ++i) o[i] = 0; int b = big.load(); while (n > b && !big.compare_exchange_weak(b, n)) {} }, &err);
+        if (small) { std::this_thread::sleep_for(std::chrono::milliseconds(60)); CHECK(big.load() > 0 && big.load() <= 32); }
+    }
+    std::string err2;
+    CHECK(platform::backend::openOutput("no-such-device-xyz", 256, [](std::int16_t*, int) {}, &err2) == nullptr && !err2.empty());
+    auto in = platform::backend::openInput("null", [&](const float*, int) {}, &err);
+    if (in) { std::this_thread::sleep_for(std::chrono::milliseconds(60)); CHECK(!in->failed()); }
+    std::printf("alsa null device: %d periods of up to %d frames in 150 ms\n", after, biggest.load());
+#endif
+}
+
 static void testI18n() {
     TranslationTable t;
     CHECK(t.parse("\xEF\xBB\xBF#name\tFran\xC3\xA7" "ais\r\n# comment\r\nHello\tBonjour\r\nTwo\\nLines\tDeux\\nlignes\r\nTab\\tx\tT\\\\y\r\n\r\nbad line without tab\r\n\tno key\r\nEmpty\t\r\n"));
@@ -165,10 +206,13 @@ static void testI18n() {
 }
 
 int main() {
-    testDevices(); testOutputStream(); testRecording(); testDecode(); testI18n();
+    testDevices(); testOutputStream(); testRecording(); testDecode(); testAlsaBackend(); testI18n();
     {   // MiniDAW plug-ins without Qt: scan a folder, create effects, process audio
-        platform::scanNativePlugins({"/tmp/mdplugins", "/tmp/does-not-exist"});
-        platform::scanNativePlugins({"/tmp/mdplugins"});   // a second scan must not list anything twice
+        // the folder with the two example plug-ins: tests/run.sh builds them into /tmp/mdplugins, CMake into <build>/mdplugins (MINIDAW_TEST_PLUGINS)
+        const char* fromEnv = std::getenv("MINIDAW_TEST_PLUGINS");
+        const std::string pluginDir = fromEnv && *fromEnv ? fromEnv : "/tmp/mdplugins";
+        platform::scanNativePlugins({pluginDir, "/tmp/does-not-exist"});
+        platform::scanNativePlugins({pluginDir});   // a second scan must not list anything twice
         const auto list = platform::nativePlugins();
         CHECK(list.size() == 2);
         bool trem = false;

@@ -273,6 +273,32 @@ void Studio::dlgTranspose() {
     const int t = m_selTrack, r = m_selRegion;
     openDialog("Transpose", {DlgField::number("Interval", 12, -48, 48, 1, 0, " semitones")}, [this, t, r](const std::vector<DlgField>& v) { m_s.transposeRegion(t, r, int(v[0].value)); });
 }
+void Studio::dlgFlam() {
+    if (!hasMidiRegion()) return;
+    const int t = m_selTrack, r = m_selRegion;
+    openDialog("Flam", {DlgField::note("Adds a quieter grace note just before every note."), DlgField::number("Spacing", 30, 2, 480, 1, 0, " ticks"), DlgField::number("Grace velocity", 60, 5, 100, 1, 0, " %")},
+               [this, t, r](const std::vector<DlgField>& v) { m_s.flamRegion(t, r, v[0].value / 960.0, int(v[1].value)); });
+}
+void Studio::dlgChop() {
+    if (!hasMidiRegion()) return;
+    const int t = m_selTrack, r = m_selRegion;
+    openDialog("Chop Notes", {DlgField::note("Cuts every note into equal pieces that retrigger."), DlgField::number("Pieces per note", 4, 2, 32)},
+               [this, t, r](const std::vector<DlgField>& v) { m_s.chopRegion(t, r, int(v[0].value)); });
+}
+void Studio::dlgRepeatRegion() {
+    if (!hasRegion()) return;
+    const int t = m_selTrack, r = m_selRegion;
+    openDialog("Repeat Region", {DlgField::number("Copies", 4, 1, 64)}, [this, t, r](const std::vector<DlgField>& v) {
+        const int n = m_s.repeatRegion(t, r, int(v[0].value));
+        if (n > 0) message(fmt("%1 copies made.", std::to_string(n)));
+    });
+}
+void Studio::dlgTransposeTrack() {
+    if (m_selTrack < 0 || m_selTrack >= int(m_tracks.size())) return;
+    const int t = m_selTrack;
+    openDialog("Transpose Track", {DlgField::note("Moves every region of the track: notes of MIDI regions, the pitch of audio regions."), DlgField::number("Interval", 12, -48, 48, 1, 0, " semitones")},
+               [this, t](const std::vector<DlgField>& v) { if (!m_s.transposeTrack(t, int(v[0].value))) message("Nothing on this track could be transposed."); });
+}
 void Studio::dlgVelocityRamp() {
     if (!hasMidiRegion()) return;
     const int t = m_selTrack, r = m_selRegion;
@@ -357,6 +383,16 @@ void Studio::dlgBeatDetective() {
         const int n = m_s.separateAtTransients(t, r, v[1].value, grids[v[2].index], v[3].value);
         if (n > 0) { m_selRegion = -1; message("Separated into " + std::to_string(n) + " regions."); }
     }, "Separate");
+}
+
+void Studio::dlgElasticQuantize() {
+    if (!hasAudioRegion()) { message("Select an audio region first."); return; }
+    const int t = m_selTrack, r = m_selRegion;
+    openDialog("Elastic Quantize", {DlgField::note("Moves every hit onto the grid by stretching the parts between the hits. The region keeps its length."), DlgField::choice("Grid", kGridChoices, 1), DlgField::slider("Sensitivity", 0.5, 0, 1, 2), DlgField::slider("Strength", 1.0, 0, 1, 2)},
+               [this, t, r](const std::vector<DlgField>& v) {
+                   const int n = m_s.elasticQuantize(t, r, kGridValues[v[0].index], v[1].value, v[2].value);
+                   message(n > 0 ? fmt("%1 hits moved to the grid.", std::to_string(n)) : "Nothing had to move.");
+               }, "Quantize");
 }
 
 // ---- audio region dialogs
@@ -506,7 +542,7 @@ void Studio::dlgPreferences() {
     const auto langs = m_host.languages ? m_host.languages() : std::vector<std::pair<std::string, std::string>>{};
     auto names = [](const std::vector<std::pair<std::string, std::string>>& v) { std::vector<std::string> n = {"System default"}; for (const auto& d : v) n.push_back(d.second); return n; };
     auto indexOf = [](const std::vector<std::pair<std::string, std::string>>& v, const std::string& idv) { for (size_t i = 0; i < v.size(); ++i) if (v[i].first == idv) return int(i) + 1; return 0; };
-    const std::vector<int> bufs = {128, 256, 512, 1024, 2048};
+    const std::vector<int> bufs = {64, 128, 256, 512, 1024, 2048};   // 64 = about 1.5 ms: only for a fast computer and an interface with a good driver
     std::vector<std::string> bufNames;
     int bufIdx = 2;
     for (size_t i = 0; i < bufs.size(); ++i) { bufNames.push_back(std::to_string(bufs[i]) + " samples (" + std::to_string(int(std::lround(bufs[i] * 1000.0 / 44100.0))) + " ms)"); if (std::to_string(bufs[i]) == get("buffer", "256")) bufIdx = int(i); }

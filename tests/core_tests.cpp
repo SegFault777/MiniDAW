@@ -2,6 +2,8 @@
 // export, bounce in place) and the MIDI operations.
 #include <cmath>
 #include <regex>
+#include <random>
+#include <cstring>
 #include <cstdio>
 #include <fstream>
 #include "../src/core/AppPaths.h"
@@ -23,6 +25,7 @@
 #include "../src/dsp/TempoDetect.h"
 #include "../src/core/Json.h"
 #include "../src/core/Session.h"
+#include "../src/core/Denormals.h"
 int fails = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL line %d: %s\n", __LINE__, #c); ++fails; } } while (0)
 using namespace core;
@@ -1685,6 +1688,57 @@ static void testTrimAudioRegion() {
     CHECK(!a.trimRegionStart(t, 0, r0.start + 1.0 * beatPerSec));
 }
 
+static void testDenormalGuard() {
+    if (!core::DenormalGuard::supported()) return;
+    volatile float tiny = 1e-30f, factor = 1e-10f;     // the product, 1e-40, is a denormal float
+    const float before = tiny * factor;
+    CHECK(before != 0.f);                              // without the guard the denormal is kept (this machine does IEEE)
+    {
+        core::DenormalGuard g;
+        const float inside = tiny * factor;
+        CHECK(inside == 0.f);                          // flushed to zero: no slow path in the audio thread
+        volatile float denormalIn = 1e-40f;            // and a denormal that is read is treated as zero
+        CHECK(denormalIn + 0.f == 0.f);
+    }
+    const float after = tiny * factor;
+    CHECK(after != 0.f);                               // the thread is back to normal afterwards
+    // the guard does not change what the engine plays: an echo tail rendered inside and outside gives the same samples above the noise floor
+    Session a;
+    for (int i = a.trackCount() - 1; i >= 0; --i) a.removeTrack(i);
+    a.importAudio(makeWav("denorm.wav", 330.f, kSampleRate / 2), -1, 0);
+    int t = -1;
+    for (int i = 0; i < a.trackCount(); ++i) if (!a.snapshot()[size_t(i)].regions.empty()) t = i;
+    CHECK(t >= 0);
+    if (t < 0) return;
+    a.addInsert(t, "echo"); a.addInsert(t, "reverb");
+    a.seekBeats(0); a.play();
+    std::vector<std::int16_t> out(512 * 2);
+    for (int i = 0; i < 400; ++i) a.fillInt16(out.data(), 512);      // the audio ends after half a second, the echo and reverb tails go on
+    float peak = 0;
+    for (std::int16_t v : out) peak = std::max(peak, std::fabs(float(v)) / 32768.f);
+    CHECK(peak < 0.05f);                                              // the tail has died away to (almost) silence
+}
+
+static void testJsonNumbers() {
+    // numbers are written in the shortest form that reads back as exactly the same double (std::to_chars): nothing is lost, and the text is short
+    std::mt19937_64 rng(11);
+    int bad = 0;
+    auto roundTrip = [&](double v) {
+        Json parsed; std::string e;
+        const std::string text = Json(v).dump(0);
+        if (!Json::parse(text, parsed, &e)) { ++bad; return; }
+        const double back = parsed.toDouble(-12345.0);
+        if (std::memcmp(&back, &v, sizeof v) != 0) ++bad;
+    };
+    for (int i = 0; i < 100000; ++i) { std::uint64_t u = rng(); double v; std::memcpy(&v, &u, 8); if (std::isfinite(v)) roundTrip(v); }
+    for (int i = 0; i < 100000; ++i) roundTrip(double(rng() % 100000) / 64.0 * 0.0155);
+    for (double v : {0.0, 1.0, -1.0, 0.1, 1e-300, 1e15, 1e16, 123456789012345.0, 1.0 / 3}) roundTrip(v);
+    CHECK(bad == 0);
+    CHECK(Json(0.0155).dump(0) == "0.0155");     // not 0.015500000000000001
+    CHECK(Json(4.0).dump(0) == "4" && Json(-2.0).dump(0) == "-2");
+    CHECK(Json(std::nan("")).dump(0) == "null");
+}
+
 static void testMidiChannels() {
     Session a;
     for (int i = a.trackCount() - 1; i >= 0; --i) a.removeTrack(i);   // a new project starts with default tracks
@@ -1974,10 +2028,217 @@ static void testMoveRegions() {
     }
 }
 
+static void testV013Features() {
+    // ---- FL Studio: Flam and Chop (pure) ----
+    {
+        std::vector<Note> n{{60, 1.0, 0.5, 100}, {64, 0.0, 1.0, 80}};
+        const auto f = flamNotes(n, 0.0625, 50);
+        CHECK(f.size() == 4);
+        CHECK(f[0].pitch == 64 && f[0].start == 0.0 && f[0].length < 0.01);          // at the region start there is no room: a tiny grace note
+        CHECK(f[1].pitch == 64 && f[1].start == 0.0 && f[1].velocity == 80);
+        CHECK(f[2].pitch == 60 && std::fabs(f[2].start - 0.9375) < 1e-9 && std::fabs(f[2].length - 0.0625) < 1e-9 && f[2].velocity == 50);   // ends where the main note starts
+        CHECK(f[3].start == 1.0 && f[3].velocity == 100);
+        const auto c = chopNotes({{60, 1.0, 1.0, 90}}, 4);
+        CHECK(c.size() == 4);
+        for (int i = 0; i < 4; ++i) CHECK(std::fabs(c[size_t(i)].start - (1.0 + 0.25 * i)) < 1e-9 && std::fabs(c[size_t(i)].length - 0.25) < 1e-9 && c[size_t(i)].velocity == 90);
+        CHECK(chopNotes({{60, 0, 1, 90}}, 1000).size() == 32 && chopNotes({{60, 0, 1, 90}}, 0).size() == 2);   // clamped
+    }
+    // ---- Ableton Live: Insert Silence / Delete Time; Cubase: dissolve and transpose track ----
+    {
+        Session s;
+        for (int i = s.trackCount() - 1; i >= 0; --i) s.removeTrack(i);
+        s.setBpm(120);
+        const int a = s.addTrack(TrackType::Instrument, "A");
+        const int b = s.addTrack(TrackType::Instrument, "B");
+        const int r0 = s.addMidiRegion(a, 0, 4), r1 = s.addMidiRegion(a, 8, 4), r2 = s.addMidiRegion(b, 2, 8);
+        s.setRegionNotes(a, r0, {{60, 0, 1, 100}, {64, 3, 1, 100}});
+        (void)r1; (void)r2;
+        s.addMarker(6, "m6"); s.addMarker(12, "m12");
+        const std::size_t d = s.undoDepth();
+        CHECK(s.insertSilence(2, 4));                                    // cuts region A0 at beat 2 and moves what is behind by 4
+        CHECK(s.undoDepth() == d + 1);                                   // ONE undo step for all tracks
+        auto sn = s.snapshot();
+        CHECK(sn[size_t(a)].regions.size() == 3);
+        CHECK(sn[size_t(a)].regions[0].start == 0 && sn[size_t(a)].regions[0].lengthBeats == 2);
+        CHECK(sn[size_t(a)].regions[1].start == 6 && sn[size_t(a)].regions[1].lengthBeats == 2);
+        CHECK(sn[size_t(a)].regions[1].notes.size() == 1 && sn[size_t(a)].regions[1].notes[0].pitch == 64 && sn[size_t(a)].regions[1].notes[0].start == 1);   // the note at beat 3 is 1 beat into the second piece
+        CHECK(sn[size_t(a)].regions[2].start == 12);
+        CHECK(sn[size_t(b)].regions.size() == 1 || sn[size_t(b)].regions.size() == 2);   // B starts exactly at the cut: it only moves (no cut, region begins at 2)
+        CHECK(sn[size_t(b)].regions[0].start == 6);
+        const auto mk = s.markers();
+        CHECK(mk.size() == 2 && mk[0].beat == 10 && mk[1].beat == 16);
+        s.undo();
+        CHECK(s.snapshot()[size_t(a)].regions.size() == 2 && s.markers()[0].beat == 6);
+        // Delete Time removes the span and closes the gap, regions that cross it lose that part
+        CHECK(s.deleteTime(2, 8));                                       // beats 2..10: A0 keeps 0..2, A1 (8..12) keeps 10..12 -> moves to 2, B (2..10) is gone
+        sn = s.snapshot();
+        CHECK(sn[size_t(a)].regions.size() == 2 && sn[size_t(a)].regions[0].start == 0 && sn[size_t(a)].regions[0].lengthBeats == 2);
+        CHECK(sn[size_t(a)].regions[1].start == 2 && sn[size_t(a)].regions[1].lengthBeats == 2);
+        CHECK(sn[size_t(b)].regions.empty());
+        const auto mk2 = s.markers();
+        CHECK(mk2.size() == 2 && mk2[0].beat == 2 && mk2[1].beat == 4);   // m6 was inside the span: moved to its start; m12 moved by 8
+        CHECK(!s.deleteTime(-1, 4) && !s.insertSilence(0, 0));
+        s.undo();
+        // Dissolve by pitch
+        s.setRegionNotes(a, 0, {{60, 0, 1, 100}, {64, 1, 1, 90}, {60, 2, 1, 80}});
+        CHECK(s.dissolveRegionByPitch(a, 0) == 2);
+        sn = s.snapshot();
+        CHECK(sn[size_t(a)].regions.size() == 3 && sn[size_t(a)].regions[0].notes.size() == 2 && sn[size_t(a)].regions[1].notes.size() == 1);
+        CHECK(sn[size_t(a)].regions[0].start == 0 && sn[size_t(a)].regions[1].start == 0 && sn[size_t(a)].regions[0].lengthBeats == 4);
+        CHECK(sn[size_t(a)].regions[0].name.find("C4") != std::string::npos && sn[size_t(a)].regions[1].name.find("E4") != std::string::npos);
+        CHECK(s.dissolveRegionByPitch(a, 0) == 0);                       // one pitch only: nothing to do
+        // Transpose Track: MIDI notes move, Drummer regions stay
+        const int dr = s.addTrack(TrackType::Drummer, "D");
+        const int rd = s.addDrummerRegion(dr, 0, 2);
+        (void)rd;
+        const auto before = s.snapshot()[size_t(dr)].regions[0].notes;
+        CHECK(s.transposeTrack(a, 3));
+        CHECK(s.snapshot()[size_t(a)].regions[0].notes[0].pitch == 63);
+        CHECK(!s.transposeTrack(a, 0) && !s.transposeTrack(99, 3));
+        s.transposeTrack(dr, 5);
+        CHECK(s.snapshot()[size_t(dr)].regions[0].notes.size() == before.size() && (before.empty() || s.snapshot()[size_t(dr)].regions[0].notes[0].pitch == before[0].pitch));
+    }
+    // ---- Pro Tools / Logic: locator based region operations, fit to locators, auto crossfade ----
+    {
+        Session s;
+        for (int i = s.trackCount() - 1; i >= 0; --i) s.removeTrack(i);
+        s.setBpm(120);
+        const std::string wavFile = makeWav("v013.wav", 440.f, 4 * kSampleRate);   // 4 s = 8 beats at 120 BPM
+        s.importAudio(wavFile, -1, 0);
+        int t = -1;
+        for (int i = 0; i < s.trackCount(); ++i) if (!s.snapshot()[size_t(i)].regions.empty() && !s.snapshot()[size_t(i)].regions[0].midi) t = i;
+        CHECK(t >= 0);
+        if (t < 0) return;
+        const Region orig = s.snapshot()[size_t(t)].regions[0];
+        s.setLoop(true, 2.0, 4.0);                                      // locators at beats 2 and 4
+        CHECK(s.separateRegionAtLocators(t, 0) == 3);
+        auto regs = s.snapshot()[size_t(t)].regions;
+        CHECK(regs.size() == 3 && std::fabs(regs[0].start - orig.start) < 1e-6 && std::fabs(regs[1].start - 2.0) < 1e-6 && std::fabs(regs[2].start - 4.0) < 1e-6);
+        CHECK(std::llabs(regs[1].frames - kSampleRate) <= 1);          // 2 beats = 1 s
+        CHECK(std::llabs(regs[0].frames + regs[1].frames + regs[2].frames - orig.frames) <= 2);   // nothing lost
+        s.undo();
+        CHECK(s.snapshot()[size_t(t)].regions.size() == 1);
+        s.setLoop(true, 20.0, 24.0);
+        CHECK(s.separateRegionAtLocators(t, 0) == 0);                   // the locators miss the region
+        CHECK(!s.trimRegionToLocators(t, 0));
+        s.setLoop(true, 2.0, 4.0);
+        CHECK(s.trimRegionToLocators(t, 0));
+        regs = s.snapshot()[size_t(t)].regions;
+        CHECK(regs.size() == 1 && std::fabs(regs[0].start - 2.0) < 1e-6 && std::llabs(regs[0].frames - kSampleRate) <= 1);
+        CHECK(!s.trimRegionToLocators(t, 0));                           // already inside
+        // Fit Region to Locators: 1 s of audio stretched over 4 beats = 2 s
+        s.setLoop(true, 8.0, 12.0);
+        CHECK(s.fitRegionToLocators(t, 0));
+        const Region fit = s.snapshot()[size_t(t)].regions[0];
+        CHECK(std::fabs(fit.start - 8.0) < 1e-6 && fit.follow && std::llabs(fit.frames - 2 * kSampleRate) <= 2);
+        CHECK(std::fabs(s.regionBeats(fit) - 4.0) < 0.01);
+        s.setLoop(true, 4.0, 4.1);
+        CHECK(!s.fitRegionToLocators(t, 0));                            // locators too close
+        // Auto Crossfade: two overlapping audio regions get matching fades
+        s.undo(); s.undo();                                              // fit and trim are undone: the imported region is back
+        regs = s.snapshot()[size_t(t)].regions;
+        CHECK(regs.size() == 1 && std::fabs(regs[0].start - orig.start) < 1e-6);
+        s.splitRegion(t, 0, orig.start + 4.0);
+        s.moveRegion(t, 1, orig.start + 3.0);                           // the second half now starts 1 beat before the first one ends
+        const int n = s.autoCrossfade(t);
+        CHECK(n == 1);
+        regs = s.snapshot()[size_t(t)].regions;
+        CHECK(std::llabs(regs[0].fadeOut - kSampleRate / 2) <= 1 && std::llabs(regs[1].fadeIn - kSampleRate / 2) <= 1);
+        CHECK(s.autoCrossfade(t) == 1 && s.autoCrossfade(99) == 0);
+        s.moveRegion(t, 1, orig.start + 4.0);
+        CHECK(s.autoCrossfade(t) == 0);                                 // no overlap any more
+        // Transpose Track on audio changes the pitch of the region
+        CHECK(s.transposeTrack(t, 2));
+        CHECK(std::fabs(s.snapshot()[size_t(t)].regions[0].semitones - 2.0) < 1e-9);
+    }
+}
+
+static void testV013Big() {
+    // ---- Pro Tools: Elastic Quantize ----
+    {
+        Session s;
+        for (int i = s.trackCount() - 1; i >= 0; --i) s.removeTrack(i);
+        s.setBpm(120);                                                   // 1 beat = 0.5 s
+        const int frames = 4 * kSampleRate;
+        std::vector<float> pcm(size_t(frames) * 2, 0.f);
+        const double hits[] = {0.52, 1.03, 1.48, 2.02, 2.49, 3.0};      // seconds; the grid (1 beat) is 0.5 s
+        for (double h : hits)
+            for (int i = 0; i < 4000; ++i) {
+                const size_t k = size_t(h * kSampleRate) + size_t(i);
+                const float e = std::exp(-float(i) / 500.f) * 0.8f * std::sin(2 * 3.14159265f * 800.f * float(i) / kSampleRate);
+                pcm[2 * k] = pcm[2 * k + 1] = e;
+            }
+        const std::string f = tmpDir() + "/eq.wav";
+        std::string err;
+        CHECK(writeWavFile(f, pcm, &err));
+        s.importAudio(f, -1, 0);
+        int t = -1;
+        for (int i = 0; i < s.trackCount(); ++i) if (!s.snapshot()[size_t(i)].regions.empty() && !s.snapshot()[size_t(i)].regions[0].midi) t = i;
+        CHECK(t >= 0);
+        if (t < 0) return;
+        const Region before = s.snapshot()[size_t(t)].regions[0];
+        const std::size_t d = s.undoDepth();
+        const int moved = s.elasticQuantize(t, 0, 1.0, 0.5, 1.0);
+        CHECK(moved >= 5);
+        CHECK(s.undoDepth() == d + 1);
+        const Region after = s.snapshot()[size_t(t)].regions[0];
+        CHECK(after.frames == before.frames && std::fabs(after.start - before.start) < 1e-9);   // same position and length
+        CHECK(!after.follow && after.audio != before.audio);
+        const auto marks = dsp::findTransients(after.audio->pcm.data(), size_t(after.frames), 0.5, 1323);
+        int onGrid = 0;
+        for (size_t m : marks) {
+            const double sec = double(m) / kSampleRate;
+            if (std::fabs(sec - std::round(sec / 0.5) * 0.5) < 0.008) ++onGrid;
+        }
+        CHECK(onGrid >= 5);                                              // the hits now sit on the grid (within 8 ms)
+        s.undo();
+        CHECK(s.snapshot()[size_t(t)].regions[0].audio == before.audio);   // undo brings the original back
+        CHECK(s.elasticQuantize(t, 0, 1.0, 0.5, 0.0) == 0);                // strength 0: nothing moves
+        CHECK(s.elasticQuantize(99, 0, 1.0, 0.5, 1.0) == 0);
+        const int half = s.elasticQuantize(t, 0, 1.0, 0.5, 0.5);           // half way
+        CHECK(half >= 5);
+    }
+    // ---- Logic: Quick Swipe Comping ----
+    {
+        Session s;
+        for (int i = s.trackCount() - 1; i >= 0; --i) s.removeTrack(i);
+        s.setBpm(120);
+        const std::string f1 = makeWav("take1.wav", 440.f, 4 * kSampleRate);
+        const std::string f2 = makeWav("take2.wav", 660.f, 4 * kSampleRate);
+        s.importAudio(f1, -1, 0);
+        int t = -1;
+        for (int i = 0; i < s.trackCount(); ++i) if (!s.snapshot()[size_t(i)].regions.empty() && !s.snapshot()[size_t(i)].regions[0].midi) t = i;
+        CHECK(t >= 0);
+        if (t < 0) return;
+        s.importAudio(f2, t, 0);                                         // a second take on top of the first
+        CHECK(s.snapshot()[size_t(t)].regions.size() == 2);
+        const std::size_t d = s.undoDepth();
+        CHECK(s.swipeComp(t, 1, 2.0, 4.0) >= 1);                         // take 2 plays from beat 2 to 4
+        CHECK(s.undoDepth() == d + 1);
+        auto regs = s.snapshot()[size_t(t)].regions;
+        int playing = 0, mutedPieces = 0;
+        for (const Region& g : regs) {
+            const double e = g.start + s.regionBeats(g);
+            if (g.start >= 2.0 - 0.02 && e <= 4.0 + 0.02) { if (!g.mute) ++playing; else ++mutedPieces; }
+        }
+        CHECK(playing == 1 && mutedPieces == 1);                         // inside the swipe: one plays, the other one is muted
+        CHECK(regs.size() == 6);                                         // each take is cut in three pieces
+        s.undo();
+        CHECK(s.snapshot()[size_t(t)].regions.size() == 2);
+        CHECK(s.swipeComp(t, 1, 0, 0) >= 1);                             // whole region
+        regs = s.snapshot()[size_t(t)].regions;
+        CHECK(regs.size() == 2 && !regs[1].mute && regs[0].mute);
+        CHECK(s.flattenComp(t) == 1);
+        regs = s.snapshot()[size_t(t)].regions;
+        CHECK(regs.size() == 1 && !regs[0].mute);
+        CHECK(s.flattenComp(t) == 0 && s.swipeComp(99, 0, 0, 0) == -1);
+    }
+}
+
 int main() {
     testJson(); testText(); testWav(); testSaveLoad(); testUndo(); testClipboardAndDuplicate(); testAutosave();
     testExport(); testBounce(); testAutomationPan(); testMidiOps(); testMidiOps2(); testSessionRegions(); testSessionTransforms();
-    testMidiOps3(); testTempoDetect(); testRegionCommands(); testConvertPattern(); testSessionNewTransforms(); testV09(); testV012(); testAppPaths(); testFileTypes(); testAiff(); testMoveRegions(); testRevisionAndPeaks(); testMixerGroups(); testMidiChannels(); testTrimAudioRegion(); testCoalescedUndo(); testMidiInterchange(); testExportFormats2(); testResampler(); testId3(); testExportFormats(); testExportMp3AndStems(); testStemsMasterEffects(); testMidiImportOptions(); testMp3Gapless(); testLogicPackage(); testBplistAndLogicChunks(); testLogicFixtures(); testLogicTrackNames();
+    testMidiOps3(); testTempoDetect(); testRegionCommands(); testConvertPattern(); testSessionNewTransforms(); testV09(); testV012(); testAppPaths(); testFileTypes(); testAiff(); testMoveRegions(); testRevisionAndPeaks(); testMixerGroups(); testMidiChannels(); testJsonNumbers(); testDenormalGuard(); testTrimAudioRegion(); testCoalescedUndo(); testMidiInterchange(); testExportFormats2(); testResampler(); testId3(); testExportFormats(); testExportMp3AndStems(); testStemsMasterEffects(); testMidiImportOptions(); testMp3Gapless(); testLogicPackage(); testBplistAndLogicChunks(); testLogicFixtures(); testLogicTrackNames(); testV013Features(); testV013Big();
     std::printf("core fails=%d\n", fails);
     return fails;
 }

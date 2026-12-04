@@ -2,6 +2,65 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.13] - 2026-12-04
+
+### Added
+- **Linux build (CMake)**: `CMakeLists.txt` builds the engine, the Qt version (`minidaw-qt`, Qt 6.4+) and the tests on Linux and macOS (Windows keeps `build.sh`). The Qt version builds and runs on Ubuntu 24.04.
+- **Linux sound (ALSA)**: `src/platform/AudioAlsa.cpp` - sound output and input through ALSA, which also reaches PipeWire and PulseAudio. libasound is loaded at run time (no libasound: silent device, no crash). Low delay: the buffer is two periods of half the asked size, the audio thread asks for real-time priority and blocks in `snd_pcm_writei`. Tested against ALSA's own `null` device (`platform_tests.cpp`); not yet tried on real sound hardware.
+- **Linux packages for the Qt version**: `packaging/linux/` - `make-deb.sh` (Debian / Ubuntu `.deb`, installs under `/opt`, launcher in `/usr/bin`, menu entry, icon) and `make-portable.sh` (`.tar.gz`; a `MiniDAW.portable` file makes the program keep settings and autosaves in a `data` folder beside it - implemented in `main.cpp` for Linux).
+- **Apple version (not built or tried: no Mac)**: `Package.swift`, `apple/MiniDAW/*.swift` (SwiftUI window, toolbar, track list, mixer, inspector; AppKit file panels, key / scroll / pinch events and the host view; a Metal arrangement view with regions, waveforms and playhead), `src/platform/AudioCoreAudio.cpp` (Core Audio output with a small device buffer) and the C bridge `src/apple/MiniDAWBridge.*` (this one is tested on Linux: `tests/bridge_tests.cpp`).
+- `tests/bench.cpp`: a benchmark of the audio engine with a busy project and a checksum of the output.
+
+- **Vulkan version on Linux** (`src/vulkan/VkMainLinux.cpp`): an X11 window (xcb), xkbcommon keyboard, system TrueType fonts with per-language fallbacks (`TrueType.cpp` gained horizontal metrics, text rendering and `.ttc` files), file dialogs through zenity / kdialog, clipboard through xclip / wl-clipboard, portable mode and XDG paths, the glyph budget and the device-list cache of the Windows shell. `VkRenderer.cpp` creates an xcb surface on Linux. CMake target `MiniDAWVulkan` (shaders compiled with glslangValidator). Tried with Xvfb + lavapipe (software Vulkan) and xdotool, including Korean text. Not there yet: input methods (Korean, Japanese, Chinese - use the Qt version), dragging files into the window, VST3, MIDI input, native Wayland.
+- **More Linux packages**: `.deb` and portable `.tar.gz` for the Vulkan version too, and AppImages for both versions (`packaging/linux/make-appimage.sh`, `fetch-tools.sh`; the Qt AppImage carries Qt and the platform plug-ins).
+- **macOS packaging and CI**: `packaging/macos/` (Qt `.app` with `macdeployqt` as `.zip` + `.dmg`; Apple `.app` universal as `.zip` + `.dmg`) and `.github/workflows/build-unix.yml` (Linux packages, macOS Qt, macOS Apple). The macOS parts have never run.
+- **Buffer size 64** (about 1.5 ms) in Preferences. The engine renders a busy project at 15 to 20 times real time with 64-frame blocks (`tests/bench.cpp 64`); how low the delay can go is decided by the sound system and the driver.
+- `core::DenormalGuard` (`src/core/Denormals.h`): the engine flushes denormal numbers to zero while it renders (x86 and ARM64), the way audio programs usually do. A benchmark of effect tails (`bench tail`) showed no difference on the test machine, so this is a precaution, not a measured gain.
+- Documentation: `docs/dev/cross-platform.md`, `docs/dev/apple.md`, Linux and macOS in `docs/user/installation.md` and `troubleshooting.md`.
+
+### Added (the 25 functions: step 3 of 3, the two big ones; wip9)
+- **Quick Swipe Comping** (Logic Pro): `Session::swipeComp` and `flattenComp` in `src/core/Features13.cpp`. Overlapping audio regions on a track are the takes; a swipe cuts them at the locators, lets the chosen take play and mutes the others there (5 ms fades at the edges). Commands: Comp: Swipe Take at Locators, Comp: Use Take for Whole Region, Comp: Flatten Track.
+- **Elastic Quantize** (Pro Tools): `Session::elasticQuantize` finds the transients, then stretches each part between two hits (`dsp::flex`, ratio kept between 0.25 and 4, no part shorter than 10 ms) so that the hits land on the grid. Dialog: grid, sensitivity, strength. The region keeps position and length; the result is a new recording inside the region (the link to the file is gone, undo restores it).
+- `testV013Big` (`tests/core_tests.cpp`): six hits that are 10 to 30 ms off the grid are found within 8 ms of the grid after Elastic Quantize; one undo step; strength 0 changes nothing. Comping: take cut in three, one playing and one muted piece between the locators, flatten leaves one region.
+- All 25 functions of the list are done now. Still to do: the unified version strings (0.13), real-hardware checks.
+
+### Added (the 25 functions: step 2 of 3, timeline and MIDI functions; wip8)
+- **Twelve functions** (`src/core/Features13.cpp`, `MidiOps.cpp`; commands in `StudioCommands.cpp`, dialogs in `StudioDialogs.cpp`): Insert Silence and Delete Time (Ableton Live), Fit Region to Locators (Logic Pro), Flam and Chop Notes (FL Studio), Separate Region at Locators, Repeat Region..., Auto Crossfade and Trim Region to Locators (Pro Tools), Transpose Track, Dissolve Region by Pitch and Move Region to Playhead (Cubase). Described in `docs/user/editing.md`.
+- `Session::splitPieces`: the cutting of a region is now a pure function (no lock, no undo step), so a function that cuts on several tracks is still one undo step. `splitRegion` uses it.
+- `testV013Features` (`tests/core_tests.cpp`): checks the results, e.g. the notes of a cut region, the marker positions after Insert Silence and Delete Time, the stretched length after Fit Region to Locators (2 s for 4 beats at 120 BPM), the fades of Auto Crossfade, undo steps (one each) and refusals.
+- Still to do: Quick Swipe Comping (Logic Pro) and Elastic Quantize (Pro Tools).
+
+### Added (the 25 functions: step 1 of 3, the thirteen effects; wip7)
+- **Thirteen new effects** (`src/dsp/EffectsExtra.cpp`), taken from five DAWs: Utility, Auto Pan, Beat Repeat (Ableton Live); Phaser, Flanger, Tremolo, Ring Shifter (Logic Pro); Maximizer (Soundgoodizer), Gater (Gross Beat), Ping-Pong Delay (FL Studio); Gate (Pro Tools Dyn3 Expander/Gate); De-esser, Stereo Enhancer (Cubase). They appear in the browser and in the insert menu (`insertEffectIds()`), and are described in `docs/user/mixing-and-effects.md`.
+- **Tempo for effects**: `dsp::Effect::setTempo(bpm)`; `Session::renderBlock` tells every insert and aux effect the tempo at the start of the block, so Sync, Gater and Beat Repeat follow tempo changes.
+- `tests/dsp_effects_extra_tests.cpp` checks each effect against what it should do (not only that it runs): +6 dB doubles the level, the phaser's notch sits at the centre frequency, a flanger impulse gives one echo at the delay time, the ring shifter's 1000 Hz tone becomes 900 + 1100 Hz, the gater's steps open and close at the right moments for 120 and 60 bpm, the ping-pong echoes alternate sides and halve, the gate closes by its range, the de-esser leaves 300 Hz alone, the beat repeat repeats exactly the slice before the interval, and so on.
+- Still to do from the list in HANDOVER.md: twelve timeline and MIDI functions (Insert Silence, Delete Time, Fit Region to Locators, Flam, Chop Notes, Separate Region at Locators, Repeat Region..., Auto Crossfade, Trim Region to Locators, Transpose Track, Dissolve Region by Pitch, Move Region to Playhead) and the two big ones (Quick Swipe Comping, Elastic Quantize).
+
+### Changed (speed, wip6)
+- **Project files are written with the shortest exact number text** (`std::to_chars` in `Json.cpp`): saving a project with 200 000 notes takes 293 ms instead of 553 ms, loading 121 ms instead of 149 ms, and the file is 21.3 MB instead of 23.2 MB (`bench project`). 3 million doubles were written and read back and every one is bit for bit the same (`core_tests.cpp`, `testJsonNumbers`, checks 200 000 of them each run). Old files read as before.
+- **Measured and left alone**: building a frame of the Vulkan interface for a 15-track project takes 0.86 ms of CPU (53 000 vertices; a 60 fps frame is 16.7 ms), idle or playing (`tests/bench_ui.cpp`); `snapshot()` of 200 000 notes takes 1 ms, an edit with its undo step 1 ms.
+- **Tried and dropped**: rewriting the reverb to run each comb filter over a whole block gave the same output but was *slower* (9.5 instead of 7.0 microseconds per block): one filter at a time is a single dependency chain, while the original interleaved 16 independent chains. The engine's remaining cost in the stress project is the synths (96 voices at once); the other effects take 4 to 7 microseconds per 256-frame block each.
+
+### Fixed (Linux, Vulkan version: "the window appears for 0.1 s and disappears", reported on Arch Linux, KDE Plasma 6.8)
+- The cause could not be reproduced here (no real GPU, no Wayland, no Arch), so the program now explains itself instead of quitting silently: a **dialog** for every start-up failure (`showError`: zenity, kdialog or xmessage), the log `vulkan-startup.log` with one line per Vulkan step (loader, instance, graphics cards and whether their queues can present to the window, surface, swap chain) and the fonts, a **crash report** (`vulkan-crash.log` with a backtrace, shown once at the next start), `--diagnose`, `--version`, `--help`, `MINIDAW_LOG=1`. The Linux CI job now starts the program under Xvfb with lavapipe and checks for "start-up complete".
+
+### Fixed (CI)
+- **`tests/run.sh` on Ubuntu failed with `alsa/asoundlib.h: No such file`**: `AudioAlsa.cpp` needed the ALSA headers only for type names although libasound is loaded at run time. It now declares the few types it uses itself, so building needs neither libasound nor `libasound2-dev` (checked by hiding `/usr/include/alsa`).
+- **`ctest` on Linux: `platform_tests` failed (plug-in list, Tremolo)**: the test scanned `/tmp/mdplugins`, which only `tests/run.sh` fills. CMake now builds the two example plug-ins (`md_tremolo`, `md_bitcrusher`) into `<build>/mdplugins` and passes that folder through `MINIDAW_TEST_PLUGINS`; the test reads it (default `/tmp/mdplugins`, so `run.sh` is unchanged).
+- **macOS jobs: "The configuration 'macos-14-arm64-us-default' is not supported"**: `build-unix.yml` uses `runs-on: macos-latest` instead of the retired `macos-14` label.
+
+- **`tests/run.sh` on Ubuntu: `xcb/xcb.h: No such file`**: `VkRenderer.cpp` included the xcb header itself, which the test job (it checks the file against a mock Vulkan header) does not have. The real Vulkan header includes it for `VK_USE_PLATFORM_XCB_KHR`; the mock declares the two xcb types it needs. Checked with `/usr/include/xcb` hidden.
+- **Linux packages: `stage.sh: Permission denied`**: the scripts lost their executable bit; the package scripts now call each other through `bash`.
+- **macOS, `platform_tests`**: the tests assumed that only the silent sound device exists. They now accept the system's devices when the machine has a sound system (one default device), and the tests that need a silent stream ask for `"null"` explicitly.
+- **macOS, `vulkan_tests` (line 878, only with libc++)**: the test looped over `s.snapshot()[2].regions`, a member of a temporary that is destroyed before the loop runs (undefined behaviour: it worked by luck with libstdc++). Reproduced with clang + libc++ and fixed by copying the regions first.
+- **A 64-frame buffer was raised to 128**: `Audio.cpp` clamped the buffer to at least 128 frames, so the 64 entry in Preferences did nothing. The minimum is 64 now.
+- **Apple version, `swift build`**: the likely compile errors were removed without being able to compile (overlapping access in `&buf, buf.count`, `CGFloat` against `Float`, a `[weak engine]` capture of a property, the header symlink replaced by the real file in `src/apple/include/`). `make-apple-app.sh` now prints the compiler's `error:` lines when `swift build` fails.
+
+### Changed (speed)
+- **Synth** renders about 1.6 times faster: a polynomial sine instead of `std::sin` on doubles (error below -108 dB), the waveform switch moved out of the per-sample loop (templates), no library `fmod` in the square wave, the sub oscillator is skipped when it is off. The output differs from before by less than -124 dB.
+- **Playback of MIDI regions** no longer converts every note from beats to frames in every block: regions and notes that cannot start or end in the block are skipped first. The output is bit-identical (same checksum in `bench.cpp`).
+- The Qt version's default version string is 0.13.
+
 ## [0.12] - 2026-11-07
 
 ### Added

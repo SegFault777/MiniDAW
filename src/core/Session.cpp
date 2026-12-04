@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "FileTypes.h"
 #include "Session.h"
+#include "Denormals.h"
 
 #include <algorithm>
 #include <cmath>
@@ -419,19 +420,11 @@ bool Session::trimRegionEnd(int t, int r, double atBeat) {
     return true;
 }
 
-void Session::splitRegion(int t, int r, double atBeat) {
-    checkpoint();
-    const auto tm = tempoMap();
-    Region a, b;
-    {
-        std::lock_guard<std::mutex> l(m_mutex);
-        if (t < 0 || t >= int(m_tracks.size()) || r < 0 || r >= int(m_tracks[size_t(t)].regions.size())) return;
-        a = m_tracks[size_t(t)].regions[size_t(r)];
-    }
-    const double len = regionBeats(a), rel = atBeat - a.start;
-    if (rel <= 0.01 || rel >= len - 0.01) return;
-    const Region orig = a;
-    b = a;
+bool Session::splitPieces(const Region& orig, double atBeat, const dsp::TempoMap& tm, Region& a, Region& b) const {
+    const double len = regionBeats(orig), rel = atBeat - orig.start;
+    if (rel <= 0.01 || rel >= len - 0.01) return false;
+    a = orig;
+    b = orig;
     b.start = atBeat;
     if (orig.midi) {
         a.lengthBeats = rel;
@@ -444,15 +437,15 @@ void Session::splitRegion(int t, int r, double atBeat) {
             else a.notes.push_back(n);
         }
     } else {
-        const i64 rf = i64(std::llround(tm->beatToFrame(atBeat) - tm->beatToFrame(orig.start)));
-        if (rf <= 0 || rf >= orig.frames) return;
+        const i64 rf = i64(std::llround(tm.beatToFrame(atBeat) - tm.beatToFrame(orig.start)));
+        if (rf <= 0 || rf >= orig.frames) return false;
         if (orig.flexed()) {   // split the source proportionally and stretch both halves again
             const i64 sf = orig.srcOffset + i64(std::llround(double(rf) / double(orig.frames) * double(orig.srcFrames)));
             a.srcFrames = sf - orig.srcOffset;
             b.srcOffset = sf;
             b.srcFrames = orig.srcOffset + orig.srcFrames - sf;
-            applyFlex(a, tm->bpmAt(a.start));
-            applyFlex(b, tm->bpmAt(b.start));
+            applyFlex(a, tm.bpmAt(a.start));
+            applyFlex(b, tm.bpmAt(b.start));
         } else {
             a.frames = rf;
             a.srcFrames = rf;
@@ -463,6 +456,19 @@ void Session::splitRegion(int t, int r, double atBeat) {
         }
         a.fadeOut = 0;   // fades stay on the outer edges of the two halves
         b.fadeIn = 0;
+    }
+    return true;
+}
+
+void Session::splitRegion(int t, int r, double atBeat) {
+    checkpoint();
+    const auto tm = tempoMap();
+    Region a, b;
+    {
+        std::lock_guard<std::mutex> l(m_mutex);
+        if (t < 0 || t >= int(m_tracks.size()) || r < 0 || r >= int(m_tracks[size_t(t)].regions.size())) return;
+        const Region orig = m_tracks[size_t(t)].regions[size_t(r)];
+        if (!splitPieces(orig, atBeat, *tm, a, b)) return;
     }
     {
         std::lock_guard<std::mutex> l(m_mutex);
@@ -1115,6 +1121,7 @@ void Session::addClicks(i64 tf, int frames, float* out) {
 // Mixes [pos, pos + frames) of the whole project into 'out'. m_mutex must be held and m_tm set.
 // 'running' is false while the transport is stopped: only live notes and effect tails are rendered.
 void Session::renderBlock(i64 pos, int frames, float* out, bool running) {
+    const DenormalGuard noDenormals;   // effect tails must not decay into slow denormal numbers
     const dsp::TempoMap& tm = *m_tm;
     const size_t n2 = size_t(frames) * 2;
     std::fill(out, out + n2, 0.f);
@@ -1122,6 +1129,7 @@ void Session::renderBlock(i64 pos, int frames, float* out, bool running) {
 
     const double beat0 = tm.frameToBeat(double(pos)), beat1 = tm.frameToBeat(double(pos + frames));
     auto bf = [&](double beat) { return i64(std::llround(tm.beatToFrame(beat))); };
+    const double blockBpm = tm.bpmAt(beat0);   // for the tempo-synced effects
     const bool jump = running && m_expected.load() != pos;
     const bool anySolo = std::any_of(m_tracks.begin(), m_tracks.end(), [](const Track& t) { return t.solo; });
     float* tb = m_trackBuf.data();
@@ -1172,12 +1180,23 @@ void Session::renderBlock(i64 pos, int frames, float* out, bool running) {
                 t.instrument->render(tb, frames);   // live notes only
             } else {
                 m_events.clear();
+                // the block in beats, two frames wider on each side: an event is placed at the nearest frame, so a note a little outside still counts
+                const double bLo = tm.frameToBeat(double(pos - 2)), bHi = tm.frameToBeat(double(pos + frames + 2));
                 if (jump) t.instrument->allNotesOff();
                 for (const Region& rg : t.regions) {
                     if (!rg.midi || rg.mute) continue;
                     const double regEnd = rg.start + rg.lengthBeats;
+                    // A region that ends before this block (and ended before 'pos' even with the longest release) or starts after it has no event
+                    // here: skip its notes without converting each of them from beats to frames. Only a jump needs notes that began earlier.
+                    if (!jump && (regEnd < bLo || rg.start > bHi)) continue;
                     for (const Note& n : rg.notes) {
                         if (n.start >= rg.lengthBeats) continue;
+                        // cheap rejection in beats, before the (non-trivial) beat -> frame conversion: the note neither starts nor ends in this block
+                        if (!jump) {
+                            const double nb = rg.start + n.start, ne = std::min(nb + n.length, regEnd);
+                            const bool startsHere = nb >= bLo && nb <= bHi, endsHere = ne >= bLo && ne <= bHi;
+                            if (!startsHere && !endsHere) continue;
+                        }
                         const i64 s = bf(rg.start + n.start);
                         i64 e = bf(std::min(rg.start + n.start + n.length, regEnd));
                         if (e <= s) e = s + 1;
@@ -1200,7 +1219,7 @@ void Session::renderBlock(i64 pos, int frames, float* out, bool running) {
         }
 
         for (auto& fx : t.inserts)
-            if (!fx->bypass) fx->process(tb, frames);
+            if (!fx->bypass) { fx->setTempo(blockBpm); fx->process(tb, frames); }
 
         // Fader (with volume automation), pan law and aux sends.
         const bool automated = !t.volAuto.empty();
@@ -1236,7 +1255,7 @@ void Session::renderBlock(i64 pos, int frames, float* out, bool running) {
     }
 
     for (size_t bus = 0; bus < m_aux.size() && m_only < 0 && !m_noSends; ++bus) {   // sends are not part of a bounce in place, nor of dry stems
-        if (!m_aux[bus]->bypass) m_aux[bus]->process(m_auxBuf[bus].data(), frames);
+        if (!m_aux[bus]->bypass) { m_aux[bus]->setTempo(blockBpm); m_aux[bus]->process(m_auxBuf[bus].data(), frames); }
         for (size_t i = 0; i < n2; ++i) out[i] += m_auxBuf[bus][i];
     }
     if (running && m_metro && m_only < 0) addClicks(pos, frames, out);

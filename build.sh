@@ -36,7 +36,7 @@
 # Optional:
 #   * VST3_SDK_DIR points to a checkout of https://github.com/steinbergmedia/vst3sdk (with submodules).
 #     When it is set and builds cleanly, the Native and Vulkan versions are built with VST3 hosting.
-#   * MINIDAW_VERSION overrides the version string (default 0.12).
+#   * MINIDAW_VERSION overrides the version string (default 0.13).
 set -euo pipefail
 
 # Git Bash would otherwise rewrite arguments such as /nologo into file paths.
@@ -50,7 +50,7 @@ DIST_NATIVE="$ROOT/dist-native/MiniDAW"
 DIST_PORTABLE="$ROOT/dist-portable/MiniDAW"
 DIST_VULKAN="$ROOT/dist-vulkan/MiniDAW"
 DIST_VULKAN_PORTABLE="$ROOT/dist-vulkan-portable/MiniDAW"
-VERSION="${MINIDAW_VERSION:-0.12}"
+VERSION="${MINIDAW_VERSION:-0.13}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
 TARGET="${1:-build}"
 
@@ -338,7 +338,9 @@ do_vulkan() {
     do_shaders
     NF_TAG=vulkan; NF_EXE=MiniDAWVulkan.exe; NF_LIBS=()
     NF_FLAGS=(-I"$(cygpath -m "$inc")")
-    NF_SOURCES=("$SRC"/vulkan/*.cpp "$SRC"/ui/FontData.cpp "$SRC"/native/Vst3Native.cpp "$SRC"/dsp/*.cpp "$SRC"/core/*.cpp "$SRC"/platform/*.cpp)
+    NF_SOURCES=()
+    for f in "$SRC"/vulkan/*.cpp; do case "$f" in */VkMainLinux.cpp) ;; *) NF_SOURCES+=("$f");; esac; done   # VkMainLinux.cpp is the X11 shell
+    NF_SOURCES+=("$SRC"/ui/FontData.cpp "$SRC"/native/Vst3Native.cpp "$SRC"/dsp/*.cpp "$SRC"/core/*.cpp "$SRC"/platform/*.cpp)
     native_family
 }
 

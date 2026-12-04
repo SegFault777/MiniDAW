@@ -5,6 +5,7 @@
 #include "VkRenderer.h"
 #include <algorithm>
 #include <cstdio>
+#include <cstdarg>
 #include <cstring>
 #include <fstream>
 #include <vector>
@@ -17,8 +18,19 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#if defined(__linux__)
+#define VK_USE_PLATFORM_XCB_KHR   // Linux: the window is an X11 window (xcb); the shell passes the connection and the window id (vulkan.h includes xcb.h for it)
+#endif
 #endif
 #include <vulkan/vulkan.h>
+
+#ifdef _WIN32
+#define VK_PLATFORM_SURFACE_X(X) X(vkCreateWin32SurfaceKHR)
+#define VK_PLATFORM_SURFACE_EXTENSION VK_KHR_WIN32_SURFACE_EXTENSION_NAME
+#else
+#define VK_PLATFORM_SURFACE_X(X) X(vkCreateXcbSurfaceKHR)
+#define VK_PLATFORM_SURFACE_EXTENSION VK_KHR_XCB_SURFACE_EXTENSION_NAME
+#endif
 
 namespace vkui {
 
@@ -27,7 +39,7 @@ namespace vkui {
     X(vkDestroyInstance) X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceQueueFamilyProperties)             \
     X(vkGetPhysicalDeviceMemoryProperties) X(vkCreateDevice) X(vkGetDeviceProcAddr) X(vkEnumerateDeviceExtensionProperties) X(vkDestroySurfaceKHR) \
     X(vkGetPhysicalDeviceSurfaceSupportKHR) X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR) X(vkGetPhysicalDeviceSurfaceFormatsKHR)               \
-    X(vkGetPhysicalDeviceSurfacePresentModesKHR) X(vkCreateWin32SurfaceKHR)
+    X(vkGetPhysicalDeviceSurfacePresentModesKHR) VK_PLATFORM_SURFACE_X(X)
 #define VK_DEVICE_FUNCS(X)                                                                                                                      \
     X(vkDestroyDevice) X(vkGetDeviceQueue) X(vkDeviceWaitIdle) X(vkCreateSwapchainKHR) X(vkDestroySwapchainKHR) X(vkGetSwapchainImagesKHR)    \
     X(vkAcquireNextImageKHR) X(vkQueuePresentKHR) X(vkQueueSubmit) X(vkCreateImageView) X(vkDestroyImageView) X(vkCreateRenderPass)           \
@@ -94,6 +106,12 @@ struct VkRenderer::Impl {
     int frameIndex = 0;
     int wantW = 0, wantH = 0;
     bool swapDirty = true;
+    std::string diag;   // what the start-up found and did, for the log (see VkRenderer::diagnostics)
+    void note(const char* fmt, ...) {
+        char b[400];
+        va_list ap; va_start(ap, fmt); std::vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
+        diag += b; diag += '\n';
+    }
 
     bool loadLibrary(std::string& err);
     bool createInstanceAndDevice(void* hinstance, void* hwnd, std::string& err);
@@ -124,8 +142,16 @@ bool VkRenderer::Impl::loadLibrary(std::string& err) {
 #else
     lib = dlopen("libvulkan.so.1", RTLD_NOW);
     if (lib) getInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
+    else note("dlopen(libvulkan.so.1) failed: %s", dlerror());
 #endif
-    if (!lib || !getInstanceProcAddr) { err = "Vulkan is not installed: vulkan-1.dll was not found. Update the graphics driver, or use MiniDAW.exe (the Native version)."; return false; }
+    note("Vulkan loader: %s", lib && getInstanceProcAddr ? "loaded" : "NOT loaded");
+    if (!lib || !getInstanceProcAddr) { 
+#ifdef _WIN32
+        err = "Vulkan is not installed: vulkan-1.dll was not found. Update the graphics driver, or use MiniDAW.exe (the Native version).";
+#else
+        err = "Vulkan is not installed: libvulkan.so.1 was not found. Install libvulkan1 and the Vulkan driver of your graphics card (mesa-vulkan-drivers, or the NVIDIA driver), or use minidaw-qt.";
+#endif
+        return false; }
     createInstance = (PFN_vkCreateInstance)getInstanceProcAddr(nullptr, "vkCreateInstance");
     if (!createInstance) { err = "The Vulkan loader does not provide vkCreateInstance."; return false; }
     return true;
@@ -147,27 +173,39 @@ bool VkRenderer::Impl::readFile(const std::string& path, std::vector<char>& out)
 }
 
 bool VkRenderer::Impl::createInstanceAndDevice(void* hinstance, void* hwnd, std::string& err) {
-    const char* instExt[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME};
+    const char* instExt[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_PLATFORM_SURFACE_EXTENSION};
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "MiniDAW";
-    app.applicationVersion = 12;
+    app.applicationVersion = 13;
     app.pEngineName = "MiniDAW Vulkan UI";
     app.apiVersion = VK_API_VERSION_1_0;
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ici.pApplicationInfo = &app;
     ici.enabledExtensionCount = 2;
     ici.ppEnabledExtensionNames = instExt;
-    if (createInstance(&ici, nullptr, &instance) != VK_SUCCESS) { err = "Could not create a Vulkan instance (is a Vulkan 1.0 driver installed?)."; return false; }
+    const VkResult instanceResult = createInstance(&ici, nullptr, &instance);
+    note("vkCreateInstance: %d", int(instanceResult));
+    if (instanceResult != VK_SUCCESS) { err = "Could not create a Vulkan instance (is a Vulkan 1.0 driver installed?)."; return false; }
 #define X(name) name = (PFN_##name)getInstanceProcAddr(instance, #name);
     VK_INSTANCE_FUNCS(X)
 #undef X
+#ifdef _WIN32
     VkWin32SurfaceCreateInfoKHR sci{VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
     sci.hinstance = (HINSTANCE)hinstance;
     sci.hwnd = (HWND)hwnd;
-    if (vkCreateWin32SurfaceKHR(instance, &sci, nullptr, &surface) != VK_SUCCESS) { err = "Could not create the Vulkan window surface."; return false; }
+    const VkResult surfaceResult = vkCreateWin32SurfaceKHR(instance, &sci, nullptr, &surface);
+#else
+    VkXcbSurfaceCreateInfoKHR sci{VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR};
+    sci.connection = static_cast<xcb_connection_t*>(hinstance);   // the xcb connection
+    sci.window = xcb_window_t(reinterpret_cast<std::uintptr_t>(hwnd));   // the window id
+    const VkResult surfaceResult = vkCreateXcbSurfaceKHR(instance, &sci, nullptr, &surface);
+#endif
+    note("create window surface: %d", int(surfaceResult));
+    if (surfaceResult != VK_SUCCESS) { err = "Could not create the Vulkan window surface."; return false; }
 
     uint32_t n = 0;
     vkEnumeratePhysicalDevices(instance, &n, nullptr);
+    note("physical devices: %u", n);
     if (n == 0) { err = "No Vulkan capable graphics card was found."; return false; }
     std::vector<VkPhysicalDevice> gpus(n);
     vkEnumeratePhysicalDevices(instance, &n, gpus.data());
@@ -179,6 +217,12 @@ bool VkRenderer::Impl::createInstanceAndDevice(void* hinstance, void* hwnd, std:
         vkEnumerateDeviceExtensionProperties(g, nullptr, &ext, exts.data());
         bool swap = false;
         for (const auto& e : exts) if (std::strcmp(e.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) swap = true;
+        {
+            VkPhysicalDeviceProperties dp;
+            vkGetPhysicalDeviceProperties(g, &dp);
+            note("  device \"%s\": type %d, api %u.%u.%u, vendor 0x%04x, driver 0x%x, %u extensions, swapchain %s", dp.deviceName, int(dp.deviceType), (dp.apiVersion >> 22),
+                 ((dp.apiVersion >> 12) & 0x3ffu), (dp.apiVersion & 0xfffu), dp.vendorID, dp.driverVersion, ext, swap ? "yes" : "NO");
+        }
         if (!swap) continue;
         uint32_t qn = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(g, &qn, nullptr);
@@ -187,6 +231,7 @@ bool VkRenderer::Impl::createInstanceAndDevice(void* hinstance, void* hwnd, std:
         for (uint32_t i = 0; i < qn; ++i) {
             VkBool32 present = VK_FALSE;
             vkGetPhysicalDeviceSurfaceSupportKHR(g, i, surface, &present);
+            note("    queue family %u: flags 0x%x, count %u, can present to this window: %s", i, unsigned(qf[i].queueFlags), qf[i].queueCount, present ? "yes" : "NO");
             if (!(qf[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) || !present) continue;
             VkPhysicalDeviceProperties props;
             vkGetPhysicalDeviceProperties(g, &props);
@@ -196,6 +241,7 @@ bool VkRenderer::Impl::createInstanceAndDevice(void* hinstance, void* hwnd, std:
         }
     }
     if (!gpu) { err = "No graphics card can show a Vulkan window."; return false; }
+    note("chosen: \"%s\", queue family %u", gpuNameStr.c_str(), family);
     vkGetPhysicalDeviceMemoryProperties(gpu, &memProps);
 
     const float prio = 1.0f;
@@ -221,17 +267,20 @@ bool VkRenderer::Impl::createSwapchain(std::string& err) {
     VkSurfaceCapabilitiesKHR caps{};
     vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu, surface, &caps);
     VkExtent2D ext = caps.currentExtent;
+    note("surface: current extent %ux%u, image extent %ux%u..%ux%u, images %u..%u, wanted window %dx%d", caps.currentExtent.width, caps.currentExtent.height, caps.minImageExtent.width,
+         caps.minImageExtent.height, caps.maxImageExtent.width, caps.maxImageExtent.height, caps.minImageCount, caps.maxImageCount, wantW, wantH);
     if (ext.width == 0xFFFFFFFFu) {
         ext.width = std::clamp<uint32_t>(uint32_t(std::max(1, wantW)), caps.minImageExtent.width, caps.maxImageExtent.width);
         ext.height = std::clamp<uint32_t>(uint32_t(std::max(1, wantH)), caps.minImageExtent.height, caps.maxImageExtent.height);
     }
-    if (ext.width == 0 || ext.height == 0) return false;   // minimised
+    if (ext.width == 0 || ext.height == 0) { note("the window has no size (0x0)"); return false; }   // minimised
     uint32_t fn = 0;
     vkGetPhysicalDeviceSurfaceFormatsKHR(gpu, surface, &fn, nullptr);
     std::vector<VkSurfaceFormatKHR> fmts(fn);
     vkGetPhysicalDeviceSurfaceFormatsKHR(gpu, surface, &fn, fmts.data());
     VkSurfaceFormatKHR chosen = fmts.empty() ? VkSurfaceFormatKHR{VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR} : fmts[0];
     for (const auto& f : fmts) if (f.format == VK_FORMAT_B8G8R8A8_UNORM && f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) chosen = f;   // colours are authored in plain 8 bit values
+    note("surface formats: %u, chosen format %d / color space %d", fn, int(chosen.format), int(chosen.colorSpace));
     format = chosen.format;
     extent = ext;
     uint32_t count = std::max(caps.minImageCount + 1, 2u);
@@ -250,7 +299,9 @@ bool VkRenderer::Impl::createSwapchain(std::string& err) {
     sci.presentMode = VK_PRESENT_MODE_FIFO_KHR;   // vsync, always available
     sci.clipped = VK_TRUE;
     sci.oldSwapchain = VK_NULL_HANDLE;
-    if (vkCreateSwapchainKHR(device, &sci, nullptr, &swapchain) != VK_SUCCESS) { err = "Could not create the swap chain."; return false; }
+    const VkResult swapResult = vkCreateSwapchainKHR(device, &sci, nullptr, &swapchain);
+    note("vkCreateSwapchainKHR %ux%u: %d", ext.width, ext.height, int(swapResult));
+    if (swapResult != VK_SUCCESS) { err = "Could not create the swap chain."; return false; }
     uint32_t in = 0;
     vkGetSwapchainImagesKHR(device, swapchain, &in, nullptr);
     images.resize(in);
@@ -536,8 +587,11 @@ bool VkRenderer::init(void* hinstance, void* hwnd, const std::string& shaderDir,
     if (!m->createSwapchain(error)) { if (error.empty()) error = "The window has no size yet."; shutdown(); return false; }
     if (!m->createPipeline(error) || !m->createAtlas(error) || !m->createFrames(error)) { shutdown(); return false; }
     m->swapDirty = false;
+    m->note("start-up complete");
     return true;
 }
+
+const std::string& VkRenderer::diagnostics() const { return m->diag; }
 
 void VkRenderer::shutdown() {
     Impl& s = *m;
