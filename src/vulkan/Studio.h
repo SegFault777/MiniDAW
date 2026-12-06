@@ -150,6 +150,7 @@ public:
     Rect lanesRect() const { return m_rLanes; }
     Rect overviewRect() const { return m_rOverview; }
     int browserTab() const { return m_browserTab; }
+    void setBrowserTab(int tab) { m_browserTab = tab; m_browserScroll = 0; }
     int mixerFilter() const { return m_mixFilter; }
     bool mixerNarrow() const { return m_mixNarrow; }
     float peakHold(int trackId) const { auto it = m_peakHold.find(trackId); return it == m_peakHold.end() ? 0.f : it->second; }
@@ -265,7 +266,7 @@ private:
     void openDialog(const std::string& title, std::vector<DlgField> fields, std::function<void(const std::vector<DlgField>&)> onOk, const std::string& okLabel = "OK");
     void drawDialog();
     void finishDialog(bool ok);
-    void dlgQuantize(); void dlgScaleQuantize(); void dlgHumanize(); void dlgChordTrigger(); void dlgArpeggiator(); void dlgTranspose(); void dlgFlam(); void dlgChop(); void dlgRepeatRegion(); void dlgTransposeTrack(); void dlgElasticQuantize();
+    void dlgQuantize(); void dlgScaleQuantize(); void dlgHumanize(); void dlgChordTrigger(); void dlgArpeggiator(); void dlgTranspose(); void dlgFlam(); void dlgChop(); void dlgRepeatRegion(); void dlgTransposeTrack(); void dlgElasticQuantize(); void dlgAudioHitsToMidi(); void dlgTransposeProject(); void dlgBatchFades(); void dlgRemoveShortRegions();
     void selectPlayingPieceAt(int t, double beat) {   // after a swipe: select the region that plays from this beat
         const auto sn = m_s.snapshot();
         if (t < 0 || t >= int(sn.size())) return;
